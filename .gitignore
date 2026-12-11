@@ -1,3 +1,7 @@
 # Python bytecode cache
 __pycache__/
 *.py[cod]
+
+# Team summaries contain member names: keep them on this machine only
+team-reports/
+team-summary*.md

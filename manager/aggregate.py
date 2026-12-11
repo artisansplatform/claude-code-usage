@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Combine everyone's shared report-YYYY-MM.json files into one team snapshot.
 
-Usage: python3 aggregate.py <dir-with-report-zips-or-json> [--out team-summary.md]
-Members send a zip of their .md + .json, so the folder is read either way: a
-loose .json, or the .json inside each zip. Anything under a snapshots/ folder
-inside a zip is skipped (it is a copy of the report). The .md reports are for
-reading; this consumes only the shared-safe .json.
+Usage: python3 aggregate.py <folder-or-zip> [--month YYYY-MM] [--out team-summary.md]
+Reports are found at any depth: loose .json files, member folders, member zips,
+and zips inside a zip. Zips are read in memory, never extracted. Anything under a
+snapshots/ folder is skipped (it is a copy of the report). The .md reports are
+for reading; this consumes only the shared-safe .json.
+With --month, reports for any other month are left out and listed, and so are
+members who only sent another month. Folders and zips with no report are always
+listed.
 
 Schema 2.0 files (collector 0.2.0+; the skill copies the collector's shared.json
 verbatim) are read by fixed paths. Older free-form files get a best-effort read
 and are marked "old schema": their keys differ per member and their numbers are
-not comparable (no holiday adjustment, whole-session main-thread tokens), so
-their token and context columns stay empty.
+not comparable (whole-session main-thread tokens), so their token and context
+columns stay empty. They did not know the office holidays, so their usage % is
+recomputed here from holidays.txt and shown with a "~": active weekdays, capped
+at the workdays, over workdays. It can read high for someone who worked a holiday.
 One row per (member, window start); a schema 2.0 file wins over an old one, a
 finished report (llm block filled) over a raw shared.json, then the newer
 generated_at.
@@ -20,10 +25,18 @@ and celebrating wins, not for ranking people.
 """
 
 import argparse
+import io
 import json
+import re
 import sys
 import zipfile
+from datetime import date, timedelta
 from pathlib import Path
+
+HOLIDAYS_FILE = Path(__file__).resolve().parent.parent / "holidays.txt"
+MAX_ZIP_DEPTH = 4
+MAX_JSON_BYTES = 5 * 1024 * 1024
+MAX_ZIP_BYTES = 200 * 1024 * 1024
 
 COLUMNS = ["Member", "Window", "Usage % (holiday-adjusted)", "Active wd", "Prompts",
            "Sessions", "Output M", "Context re-read B (main+subagents)", "Median ctx K",
@@ -32,9 +45,8 @@ COLUMNS = ["Member", "Window", "Usage % (holiday-adjusted)", "Active wd", "Promp
 
 # Old free-form reports: the key paths members' reports actually used, first hit wins.
 OLD_SCHEMA_PATHS = {
-    "Usage % (holiday-adjusted)": ["headline.usage_pct", "headline.monthly_usage_pct"],
-    "Active wd": ["headline.active_workdays", "headline.active_days"],
-    "Prompts": ["headline.prompts_total", "headline.prompts"],
+    "Prompts": ["headline.prompts_total", "headline.prompts",
+                "headline.prompts_in_sessions"],
     "Sessions": ["headline.sessions"],
     "Prompt score %": ["prompt_quality.overall_pct"],
     "Plan %": ["working_style.plan_mode_session_pct", "style.plan_mode_pct",
@@ -48,6 +60,11 @@ OLD_SCHEMA_PATHS = {
                        "data_retention_attestation.answer",
                        "data_retention_attestation"],
 }
+# Same idea for usage. headline.active_days is not used: it can include weekends.
+OLD_USAGE_PATHS = ["headline.usage_pct", "headline.monthly_usage_pct",
+                   "headline.usage_pct_sessions"]
+OLD_ACTIVE_WD_PATHS = ["headline.active_workdays", "headline.active_workdays_sessions",
+                       "session_based_supplement.weekdays_with_a_session"]
 
 
 def get(d, path):
@@ -118,7 +135,50 @@ def row_v2(d):
     }
 
 
-def row_old(d):
+def load_holidays(path):
+    """Dates in holidays.txt: one YYYY-MM-DD per line, '#' comments allowed."""
+    days = set()
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        print(f"warning: no holiday list ({e}); usage % is not holiday-adjusted",
+              file=sys.stderr)
+        return days
+    for line in lines:
+        text = line.split("#", 1)[0].strip()
+        if text:
+            try:
+                days.add(date.fromisoformat(text))
+            except ValueError:
+                print(f"warning: holidays.txt: not a date: {text}", file=sys.stderr)
+    return days
+
+
+def first_num(d, paths):
+    return next((v for v in (num(get(d, p)) for p in paths) if v is not None), None)
+
+
+def old_usage(d, holidays):
+    """(usage %, active workdays) of an old report, adjusted for office holidays."""
+    raw = first_num(d, OLD_USAGE_PATHS)
+    active = first_num(d, OLD_ACTIVE_WD_PATHS)
+    try:
+        start = date.fromisoformat(str(get(d, "window.from")))
+        end = date.fromisoformat(str(get(d, "window.to")))
+    except ValueError:
+        return (None if raw is None else f"{raw} raw"), active
+    weekdays = [day for day in (start + timedelta(n) for n in range((end - start).days + 1))
+                if day.weekday() < 5]
+    workdays = sum(day not in holidays for day in weekdays)
+    if active is None and raw is not None:
+        active = round(raw * len(weekdays) / 100)
+    if active is None or not workdays:
+        return (None if raw is None else f"{raw} raw"), active
+    capped = min(active, workdays)
+    return f"~{100 * capped / workdays:.1f}", f"~{capped}/{workdays}"
+
+
+def row_old(d, holidays):
     """Pre-2.0 free-form report: best effort over the keys members used."""
     row = {c: None for c in COLUMNS}
     row.update({"Member": f"{d.get('member')} (old schema)",
@@ -130,32 +190,70 @@ def row_old(d):
             if v is not None and not isinstance(v, (dict, list)):
                 row[col] = v
                 break
+    row["Usage % (holiday-adjusted)"], row["Active wd"] = old_usage(d, holidays)
     return row
 
 
-def report_blobs(reports_dir):
-    """(label, json text) per report, from a loose .json or from inside a .zip."""
-    d = Path(reports_dir)
-    if not d.is_dir():
-        sys.exit(f"not a folder: {reports_dir}")
-    for f in sorted(d.iterdir()):
-        suffix = f.suffix.lower()
+def zip_entries(data, label, depth):
+    """(path, json text or None) per file in a zip, including zips inside it."""
+    try:
+        with zipfile.ZipFile(data) as z:
+            for info in sorted(z.infolist(), key=lambda i: i.filename):
+                if info.is_dir():
+                    continue
+                path = f"{label}/{info.filename.replace(chr(92), '/')}"
+                try:
+                    yield from file_entries(path, info.file_size,
+                                            lambda: z.read(info), depth)
+                except Exception as e:
+                    print(f"skip {path}: {e}", file=sys.stderr)
+    except zipfile.BadZipFile as e:
+        print(f"skip {label}: {e}", file=sys.stderr)
+
+
+def file_entries(path, size, read, depth=0):
+    """One file: (path, json text), the contents of a zip, or (path, None)."""
+    low = path.lower()
+    name = low.rsplit("/", 1)[-1]
+    if ("__macosx/" in low or "snapshots/" in low or name.startswith("._")
+            or name == ".ds_store"):
+        return
+    if low.endswith(".zip"):
+        yield path, None
+        if depth >= MAX_ZIP_DEPTH or size > MAX_ZIP_BYTES:
+            print(f"skip {path}: zip too large or nested too deep", file=sys.stderr)
+            return
+        yield from zip_entries(io.BytesIO(read()), path, depth + 1)
+    elif low.endswith(".json"):
+        if size > MAX_JSON_BYTES:
+            print(f"skip {path}: too large for a report", file=sys.stderr)
+            yield path, None
+            return
+        yield path, read().decode("utf-8-sig")
+    else:
+        yield path, None
+
+
+def report_entries(source):
+    """(path, json text or None) for every file under a folder, or in one zip."""
+    src = Path(source)
+    if src.is_file() and src.suffix.lower() == ".zip":
+        yield from file_entries(src.name, src.stat().st_size, src.read_bytes)
+        return
+    if not src.is_dir():
+        sys.exit(f"not a folder or .zip: {source}")
+    for f in sorted(p for p in src.rglob("*") if p.is_file()):
+        path = f.relative_to(src).as_posix()
         try:
-            if suffix == ".json":
-                yield f.name, f.read_text(encoding="utf-8-sig")
-            elif suffix == ".zip":
-                found = 0
-                with zipfile.ZipFile(f) as z:
-                    for name in sorted(z.namelist()):
-                        norm = name.replace("\\", "/").lower()
-                        if not norm.endswith(".json") or "snapshots/" in norm:
-                            continue
-                        found += 1
-                        yield f"{f.name}:{name}", z.read(name).decode("utf-8-sig")
-                if not found:
-                    print(f"skip {f.name}: no report .json inside", file=sys.stderr)
+            yield from file_entries(path, f.stat().st_size, f.read_bytes)
         except Exception as e:
-            print(f"skip {f.name}: {e}", file=sys.stderr)
+            print(f"skip {path}: {e}", file=sys.stderr)
+
+
+def parents(path):
+    """Every folder and zip that holds this path, outermost first."""
+    parts = path.split("/")
+    return ["/".join(parts[:n]) for n in range(1, len(parts))]
 
 
 def cell(v):
@@ -164,12 +262,24 @@ def cell(v):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("reports_dir")
+    ap.add_argument("reports", help="folder or .zip with the members' reports")
+    ap.add_argument("--month", metavar="YYYY-MM",
+                    help="keep only this month's reports and list the rest")
     ap.add_argument("--out", default="team-summary.md")
     args = ap.parse_args()
+    if args.month and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", args.month):
+        ap.error("--month must look like 2026-11")
+    holidays = load_holidays(HOLIDAYS_FILE)
 
     best = {}   # (member, window start) -> (rank, label, row)
-    for label, text in report_blobs(args.reports_dir):
+    containers, with_report = set(), set()
+    months, names = {}, {}   # member key -> months sent / name as written
+    for label, text in report_entries(args.reports):
+        if label.lower().endswith(".zip"):
+            containers.add(label)
+        containers.update(parents(label)[-1:])
+        if text is None:
+            continue
         try:
             data = json.loads(text)
         except Exception as e:
@@ -179,14 +289,22 @@ def main():
             print(f"skip {label}: not a member report", file=sys.stderr)
             continue
         v2 = str(data.get("schema_version", "")).startswith("2.")
-        row = row_v2(data) if v2 else row_old(data)
+        with_report.update(parents(label))
+        start = str(get(data, "window.from"))
+        member = " ".join(str(data["member"]).split())
+        names.setdefault(member.casefold(), member)
+        month = start[:7] if get(data, "window.from") else "undated"
+        months.setdefault(member.casefold(), set()).add(month)
+        if args.month and month != args.month:
+            print(f"wrong month: {label} is {month}", file=sys.stderr)
+            continue
+        row = row_v2(data) if v2 else row_old(data, holidays)
         row["_v2"] = v2
-        key = (" ".join(str(data["member"]).split()).casefold(),
-               str(get(data, "window.from")))
+        key = (member.casefold(), start)
         # a finished report (llm block filled) beats a raw shared.json copy
         filled = v2 and any(v is not None for v in (data.get("llm") or {}).values())
         rank = (v2, filled, str(data.get("generated_at") or ""),
-                label.rsplit("/", 1)[-1].rsplit(":", 1)[-1].startswith("report-"))
+                label.rsplit("/", 1)[-1].startswith("report-"))
         if key in best:
             kept = max(best[key], (rank, label, row), key=lambda t: t[0])
             dropped = best[key] if kept is not best[key] else (rank, label, row)
@@ -195,7 +313,8 @@ def main():
         else:
             best[key] = (rank, label, row)
     if not best:
-        sys.exit("no readable report .json found (loose or inside a .zip)")
+        sys.exit("no readable report .json found" + (f" for {args.month}" if args.month
+                                                     else ""))
 
     rows = [r for _, _, r in sorted(best.values(),
                                     key=lambda t: (str(t[2]["Member"]).casefold(),
@@ -214,12 +333,24 @@ def main():
         f" | sessions {sum(num(r['Sessions']) or 0 for r in rows)}"
         f" | output {output / 1e6:.1f}M | context re-read {reread / 1e9:.2f}B"
         f" (tokens: schema 2.0 rows only)",
-        f"Old-schema rows: {old_rows} (best-effort read; not comparable with 2.0 rows)",
+        f"Old-schema rows: {old_rows} (best-effort read; not comparable with 2.0 rows;"
+        f" ~ = usage adjusted here from holidays.txt)",
     ]
+    if args.month:
+        late = [f"{names[m]} (sent {', '.join(sorted(sent))})"
+                for m, sent in sorted(months.items()) if args.month not in sent]
+        if late:
+            summary.append(f"No {args.month} report, another month sent instead: "
+                           + "; ".join(late))
+    empty = sorted(c for c in containers - with_report
+                   if not any(c.startswith(o + "/") for o in containers - with_report))
+    if empty:
+        summary.append("No report inside: " + "; ".join(empty))
     windows = {r["Window"] for r in rows}
     if len(windows) > 1:
         summary.append(f"Note: rows cover {len(windows)} different windows; check the "
-                       f"Window column before comparing.")
+                       f"Window column before comparing"
+                       + ("." if args.month else ", or pass --month YYYY-MM."))
     Path(args.out).write_text("\n".join(lines) + "\n\n" + "\n\n".join(summary) + "\n",
                               encoding="utf-8")
     print(f"{len(rows)} reports -> {args.out}")
